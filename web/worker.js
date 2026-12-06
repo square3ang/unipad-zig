@@ -2,40 +2,44 @@
 const td = new TextDecoder();
 const te = new TextEncoder();
 
-let wasmPromise = null;
+let wasmModulePromise = null;
 
-async function loadWasm() {
-  if (!wasmPromise) {
-    wasmPromise = (async () => {
-      const url = new URL('./ableton-converter.wasm?v=5', self.location.href);
+async function loadWasmModule() {
+  if (!wasmModulePromise) {
+    wasmModulePromise = (async () => {
+      const url = new URL('./ableton-converter.wasm?v=6', self.location.href);
       try {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`Failed to load WASM module (HTTP ${res.status}).`);
-        if (WebAssembly.instantiateStreaming && res.headers.get('content-type')?.includes('wasm')) {
-          const { instance } = await WebAssembly.instantiateStreaming(res, {});
-          return instance.exports;
+        if (WebAssembly.compileStreaming && res.headers.get('content-type')?.includes('wasm')) {
+          return await WebAssembly.compileStreaming(res);
         }
         const buf = await res.arrayBuffer();
-        const { instance } = await WebAssembly.instantiate(buf, {});
-        return instance.exports;
+        return await WebAssembly.compile(buf);
       } catch (err) {
-        wasmPromise = null;
+        wasmModulePromise = null;
         throw err;
       }
     })();
   }
-  return wasmPromise;
+  return wasmModulePromise;
+}
+
+async function createWasmInstance() {
+  const mod = await loadWasmModule();
+  const { exports } = await WebAssembly.instantiate(mod, {});
+  return exports;
 }
 
 function readWasmError(ex) {
-  const ptr = ex.wasm_last_error_ptr();
-  const len = ex.wasm_last_error_len();
+  const ptr = ex.wasm_last_error_ptr() >>> 0;
+  const len = ex.wasm_last_error_len() >>> 0;
   if (!ptr || !len) return 'An unknown conversion error occurred.';
   return td.decode(new Uint8Array(ex.memory.buffer, ptr, len));
 }
 
 function writeBytes(ex, bytes) {
-  const ptr = ex.wasm_alloc(bytes.length);
+  const ptr = ex.wasm_alloc(bytes.length) >>> 0;
   if (!ptr) throw new Error('WASM memory allocation failed (project is too large).');
   new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
   return ptr;
@@ -48,8 +52,8 @@ self.addEventListener('message', async (ev) => {
   const t0 = performance.now();
   try {
     self.postMessage({ type: 'progress', phase: 'Initializing WASM engine…', determinate: false });
-    const ex = await loadWasm();
-    ex.wasm_reset();
+    // Fresh instance per conversion so WASM linear memory is reclaimed after each run.
+    const ex = await createWasmInstance();
 
     if (msg.mode === 'zip') {
       self.postMessage({ type: 'progress', phase: 'Extracting and filtering archive…', determinate: false });
@@ -91,12 +95,12 @@ self.addEventListener('message', async (ev) => {
     ex.wasm_free(fbPtr, fbBytes.length);
     if (rc !== 0) throw new Error(`Conversion failed: ${readWasmError(ex)}`);
 
-    const jPtr = ex.wasm_out_json_ptr();
-    const jLen = ex.wasm_out_json_len();
+    const jPtr = ex.wasm_out_json_ptr() >>> 0;
+    const jLen = ex.wasm_out_json_len() >>> 0;
     const summary = JSON.parse(td.decode(new Uint8Array(ex.memory.buffer, jPtr, jLen)));
 
-    const zPtr = ex.wasm_out_zip_ptr();
-    const zLen = ex.wasm_out_zip_len();
+    const zPtr = ex.wasm_out_zip_ptr() >>> 0;
+    const zLen = ex.wasm_out_zip_len() >>> 0;
     const outZip = new Uint8Array(ex.memory.buffer, zPtr, zLen).slice();
     ex.wasm_reset();
 

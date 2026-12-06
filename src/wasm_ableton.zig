@@ -138,7 +138,7 @@ fn extractZipIntoFiles(data: []const u8) !usize {
     const total_entries: usize = std.mem.readInt(u16, data[eocd + 10 ..][0..2], .little);
     const cd_size: usize = std.mem.readInt(u32, data[eocd + 12 ..][0..4], .little);
     const cd_offset: usize = std.mem.readInt(u32, data[eocd + 16 ..][0..4], .little);
-    if (cd_offset > data.len or cd_offset + cd_size > data.len) return error.InvalidZip;
+    if (cd_offset > data.len or cd_size > data.len - cd_offset) return error.InvalidZip;
 
     const window_buf = try alloc.alloc(u8, std.compress.flate.max_window_len);
     defer alloc.free(window_buf);
@@ -157,18 +157,19 @@ fn extractZipIntoFiles(data: []const u8) !usize {
         const extra_len: usize = std.mem.readInt(u16, data[pos + 30 ..][0..2], .little);
         const comment_len: usize = std.mem.readInt(u16, data[pos + 32 ..][0..2], .little);
         const local_off: usize = std.mem.readInt(u32, data[pos + 42 ..][0..4], .little);
-        if (pos + 46 + name_len + extra_len + comment_len > cd_end) return error.InvalidZip;
+        if (46 + name_len + extra_len + comment_len > cd_end - pos) return error.InvalidZip;
 
         const name = data[pos + 46 .. pos + 46 + name_len];
         pos += 46 + name_len + extra_len + comment_len;
 
         if (!isRelevantProjectFile(name)) continue;
-        if (local_off + 30 > data.len) return error.InvalidZip;
+        if (local_off > data.len or data.len - local_off < 30) return error.InvalidZip;
         if (std.mem.readInt(u32, data[local_off..][0..4], .little) != 0x04034b50) return error.InvalidZip;
         const l_name_len: usize = std.mem.readInt(u16, data[local_off + 26 ..][0..2], .little);
         const l_extra_len: usize = std.mem.readInt(u16, data[local_off + 28 ..][0..2], .little);
+        if (30 + l_name_len + l_extra_len > data.len - local_off) return error.InvalidZip;
         const payload_start = local_off + 30 + l_name_len + l_extra_len;
-        if (payload_start + comp_sz > data.len) return error.InvalidZip;
+        if (comp_sz > data.len - payload_start) return error.InvalidZip;
         const payload = data[payload_start .. payload_start + comp_sz];
 
         const out_bytes: []u8 = switch (method) {
@@ -178,8 +179,8 @@ fn extractZipIntoFiles(data: []const u8) !usize {
                 var decomp = std.compress.flate.Decompress.init(&in_reader, .raw, window_buf);
                 var out_list: std.ArrayList(u8) = .empty;
                 errdefer out_list.deinit(alloc);
-                if (uncomp_sz > 0 and uncomp_sz <= 128 * 1024 * 1024) {
-                    try out_list.ensureTotalCapacity(alloc, uncomp_sz);
+                if (uncomp_sz > 0 and uncomp_sz <= 512 * 1024 * 1024) {
+                    try out_list.ensureTotalCapacityPrecise(alloc, uncomp_sz);
                 }
                 var tmp: [16384]u8 = undefined;
                 while (true) {

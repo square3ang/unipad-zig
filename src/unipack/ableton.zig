@@ -166,6 +166,15 @@ pub fn convertFilesToUniPackZipBuffer(
 
     var zw: ZipBufWriter = .{};
     defer zw.deinit(gpa);
+    // Pre-size output buffer to avoid power-of-two doubling fragmentation in BrkAllocator (WASM).
+    var est_bytes: usize = 32 * 1024;
+    for (proj.raw_sounds) |rs| est_bytes +|= rs.bytes.len + 128;
+    for (proj.led_cells) |anims| {
+        for (anims) |anim| est_bytes +|= anim.events.len * 24 + 128;
+    }
+    est_bytes +|= proj.auto_play.len * 20;
+    try zw.buf.ensureTotalCapacityPrecise(gpa, est_bytes);
+
     const summary = try emitUniPackEntries(wa, &proj, &zw, gpa);
     try zw.finish(gpa);
 
@@ -358,6 +367,8 @@ fn emitUniPackEntries(
     // 3. keyLED/*
     var led_pads: usize = 0;
     var led_events: usize = 0;
+    var lb: std.ArrayList(u8) = .empty;
+    defer lb.deinit(wa);
     for (0..proj.chain_count) |ch| {
         for (0..8) |r| {
             for (0..8) |col| {
@@ -367,7 +378,7 @@ fn emitUniPackEntries(
                 for (anim_list, 0..) |anim, k| {
                     const evs = anim.events;
                     led_events += evs.len;
-                    var lb: std.ArrayList(u8) = .empty;
+                    lb.clearRetainingCapacity();
                     for (evs) |ev| {
                         switch (ev) {
                             .pad_on => |on| {
@@ -4406,7 +4417,27 @@ fn shouldProcessSample(pm: PadMapping, vf: VirtualFile) bool {
     return false;
 }
 
-/// Applies transpose (linear-interp pitch resample), fade-in/out, and gain to stereo f32 PCM -> 16-bit WAV.
+fn writeStereoPcm16WavHeader(out: []u8, data_sz: u32, sample_rate: u32) void {
+    @memcpy(out[0..4], "RIFF");
+    std.mem.writeInt(u32, out[4..8], 36 + data_sz, .little);
+    @memcpy(out[8..12], "WAVE");
+    @memcpy(out[12..16], "fmt ");
+    std.mem.writeInt(u32, out[16..20], 16, .little);
+    std.mem.writeInt(u16, out[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, out[22..24], 2, .little); // stereo
+    std.mem.writeInt(u32, out[24..28], sample_rate, .little);
+    std.mem.writeInt(u32, out[28..32], sample_rate * 4, .little);
+    std.mem.writeInt(u16, out[32..34], 4, .little);
+    std.mem.writeInt(u16, out[34..36], 16, .little);
+    @memcpy(out[36..40], "data");
+    std.mem.writeInt(u32, out[40..44], data_sz, .little);
+}
+
+inline fn f32ToPcm16(s: f32) i16 {
+    return @intFromFloat(@round(std.math.clamp(s, -1.0, 1.0) * 32767.0));
+}
+
+/// Applies transpose (linear-interp pitch resample), fade-in/out, and gain directly to 16-bit WAV.
 fn renderStereoPcmFx(
     a: std.mem.Allocator,
     stereo_f32: []const f32,
@@ -4426,8 +4457,9 @@ fn renderStereoPcmFx(
     const out_frames_raw: usize = @intFromFloat(@max(1.0, @round(@as(f64, @floatFromInt(in_frames)) / pitch_ratio)));
     const out_frames = @min(out_frames_raw, 48000 * 120); // cap 2 min per pad
 
-    const buf = try a.alloc(f32, out_frames * 2);
-    defer a.free(buf);
+    const data_sz: u32 = @intCast(out_frames * 4);
+    const out = try a.alloc(u8, 44 + data_sz);
+    writeStereoPcm16WavHeader(out, data_sz, sr);
 
     const fade_in_frames: usize = @min(out_frames, @as(usize, @intFromFloat(@max(0.0, @as(f64, fade_in_ms) * @as(f64, @floatFromInt(sr)) / 1000.0))));
     const fade_out_frames: usize = @min(out_frames, @as(usize, @intFromFloat(@max(0.0, @as(f64, fade_out_ms) * @as(f64, @floatFromInt(sr)) / 1000.0))));
@@ -4442,21 +4474,81 @@ fn renderStereoPcmFx(
             env *= @as(f32, @floatFromInt(rem)) / @as(f32, @floatFromInt(fade_out_frames));
         }
 
+        var l: f32 = undefined;
+        var r: f32 = undefined;
         if (transpose_semitones == 0) {
-            buf[i * 2] = stereo_f32[i * 2] * env;
-            buf[i * 2 + 1] = stereo_f32[i * 2 + 1] * env;
+            l = stereo_f32[i * 2] * env;
+            r = stereo_f32[i * 2 + 1] * env;
         } else {
             const src_pos = @as(f64, @floatFromInt(i)) * pitch_ratio;
             const idx0: usize = @min(@as(usize, @intFromFloat(@floor(src_pos))), in_frames - 1);
             const idx1: usize = @min(idx0 + 1, in_frames - 1);
             const frac: f32 = @floatCast(src_pos - @floor(src_pos));
-            const l = stereo_f32[idx0 * 2] * (1.0 - frac) + stereo_f32[idx1 * 2] * frac;
-            const r = stereo_f32[idx0 * 2 + 1] * (1.0 - frac) + stereo_f32[idx1 * 2 + 1] * frac;
-            buf[i * 2] = l * env;
-            buf[i * 2 + 1] = r * env;
+            l = (stereo_f32[idx0 * 2] * (1.0 - frac) + stereo_f32[idx1 * 2] * frac) * env;
+            r = (stereo_f32[idx0 * 2 + 1] * (1.0 - frac) + stereo_f32[idx1 * 2 + 1] * frac) * env;
         }
+        std.mem.writeInt(i16, out[44 + i * 4 ..][0..2], f32ToPcm16(l), .little);
+        std.mem.writeInt(i16, out[44 + i * 4 + 2 ..][0..2], f32ToPcm16(r), .little);
     }
-    return try encodeStereoPcm16Wav(a, buf, sr);
+    return out;
+}
+
+fn renderWavSliceFx(
+    a: std.mem.Allocator,
+    w: WavSlice,
+    start_frame: usize,
+    in_frames: usize,
+    transpose_semitones: i8,
+    fade_in_ms: f32,
+    fade_out_ms: f32,
+    gain: f32,
+) ![]u8 {
+    const pitch_ratio: f64 = if (transpose_semitones != 0)
+        std.math.pow(f64, 2.0, @as(f64, @floatFromInt(transpose_semitones)) / 12.0)
+    else
+        1.0;
+    const out_frames_raw: usize = @intFromFloat(@max(1.0, @round(@as(f64, @floatFromInt(in_frames)) / pitch_ratio)));
+    const out_frames = @min(out_frames_raw, 48000 * 120);
+
+    const data_sz: u32 = @intCast(out_frames * 4);
+    const out = try a.alloc(u8, 44 + data_sz);
+    writeStereoPcm16WavHeader(out, data_sz, w.sample_rate);
+
+    const r_ch: usize = if (w.channels > 1) 1 else 0;
+    const fade_in_frames: usize = @min(out_frames, @as(usize, @intFromFloat(@max(0.0, @as(f64, fade_in_ms) * @as(f64, @floatFromInt(w.sample_rate)) / 1000.0))));
+    const fade_out_frames: usize = @min(out_frames, @as(usize, @intFromFloat(@max(0.0, @as(f64, fade_out_ms) * @as(f64, @floatFromInt(w.sample_rate)) / 1000.0))));
+
+    for (0..out_frames) |i| {
+        var env: f32 = gain;
+        if (fade_in_frames > 0 and i < fade_in_frames) {
+            env *= @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(fade_in_frames));
+        }
+        if (fade_out_frames > 0 and i >= out_frames - fade_out_frames) {
+            const rem = out_frames - i;
+            env *= @as(f32, @floatFromInt(rem)) / @as(f32, @floatFromInt(fade_out_frames));
+        }
+
+        var l: f32 = undefined;
+        var r: f32 = undefined;
+        if (transpose_semitones == 0) {
+            l = readWavSampleF32(w, start_frame + i, 0) * env;
+            r = readWavSampleF32(w, start_frame + i, r_ch) * env;
+        } else {
+            const src_pos = @as(f64, @floatFromInt(i)) * pitch_ratio;
+            const idx0: usize = @min(@as(usize, @intFromFloat(@floor(src_pos))), in_frames - 1);
+            const idx1: usize = @min(idx0 + 1, in_frames - 1);
+            const frac: f32 = @floatCast(src_pos - @floor(src_pos));
+            const l0 = readWavSampleF32(w, start_frame + idx0, 0);
+            const l1 = readWavSampleF32(w, start_frame + idx1, 0);
+            const r0 = readWavSampleF32(w, start_frame + idx0, r_ch);
+            const r1 = readWavSampleF32(w, start_frame + idx1, r_ch);
+            l = (l0 * (1.0 - frac) + l1 * frac) * env;
+            r = (r0 * (1.0 - frac) + r1 * frac) * env;
+        }
+        std.mem.writeInt(i16, out[44 + i * 4 ..][0..2], f32ToPcm16(l), .little);
+        std.mem.writeInt(i16, out[44 + i * 4 + 2 ..][0..2], f32ToPcm16(r), .little);
+    }
+    return out;
 }
 
 fn processSampleFile(
@@ -4483,14 +4575,7 @@ fn processSampleFile(
         const s: usize = @intCast(@min(start_frame, w.total_frames));
         const e: usize = @intCast(if (end_frame > start_frame) @min(end_frame, w.total_frames) else w.total_frames);
         if (e <= s) return null;
-        const n_frames = e - s;
-        const stereo = try a.alloc(f32, n_frames * 2);
-        defer a.free(stereo);
-        for (0..n_frames) |f| {
-            stereo[f * 2] = readWavSampleF32(w, s + f, 0);
-            stereo[f * 2 + 1] = readWavSampleF32(w, s + f, if (w.channels > 1) 1 else 0);
-        }
-        const wav_bytes = try renderStereoPcmFx(a, stereo, w.sample_rate, pm.transpose_semitones, pm.fade_in_ms, pm.fade_out_ms, gain);
+        const wav_bytes = try renderWavSliceFx(a, w, s, e - s, pm.transpose_semitones, pm.fade_in_ms, pm.fade_out_ms, gain);
         const stem = stemOfPath(vf.rel_path);
         const new_name = try std.fmt.allocPrint(a, "{s}_fx.wav", .{stem});
         return .{ .rel_path = new_name, .bytes = wav_bytes };
@@ -4647,23 +4732,9 @@ fn trimMp3Bytes(a: std.mem.Allocator, bytes: []const u8, start_frame: u64, end_f
 fn encodeStereoPcm16Wav(a: std.mem.Allocator, stereo_f32: []const f32, sample_rate: u32) ![]u8 {
     const data_sz: u32 = @intCast(stereo_f32.len * 2);
     const out = try a.alloc(u8, 44 + data_sz);
-    @memcpy(out[0..4], "RIFF");
-    std.mem.writeInt(u32, out[4..8], 36 + data_sz, .little);
-    @memcpy(out[8..12], "WAVE");
-    @memcpy(out[12..16], "fmt ");
-    std.mem.writeInt(u32, out[16..20], 16, .little);
-    std.mem.writeInt(u16, out[20..22], 1, .little); // PCM
-    std.mem.writeInt(u16, out[22..24], 2, .little); // stereo
-    std.mem.writeInt(u32, out[24..28], sample_rate, .little);
-    std.mem.writeInt(u32, out[28..32], sample_rate * 4, .little);
-    std.mem.writeInt(u16, out[32..34], 4, .little);
-    std.mem.writeInt(u16, out[34..36], 16, .little);
-    @memcpy(out[36..40], "data");
-    std.mem.writeInt(u32, out[40..44], data_sz, .little);
+    writeStereoPcm16WavHeader(out, data_sz, sample_rate);
     for (stereo_f32, 0..) |s, i| {
-        const clamped = std.math.clamp(s, -1.0, 1.0);
-        const v: i16 = @intFromFloat(@round(clamped * 32767.0));
-        std.mem.writeInt(i16, out[44 + i * 2 ..][0..2], v, .little);
+        std.mem.writeInt(i16, out[44 + i * 2 ..][0..2], f32ToPcm16(s), .little);
     }
     return out;
 }
@@ -4711,26 +4782,37 @@ fn mixWavLayers(a: std.mem.Allocator, raw_sounds: []const VirtualFile, entries: 
     }
     if (max_frames == 0) return null;
 
-    const mix = try a.alloc(f32, max_frames * 2);
-    defer a.free(mix);
-    @memset(mix, 0.0);
-
+    // Two-pass peak scan + direct PCM16 write avoids allocating an intermediate f32 mix buffer in work_arena.
     var peak: f32 = 0.0;
-    for (wavs[0..entries.len]) |w| {
-        const n: usize = @intCast(w.total_frames);
-        for (0..n) |f| {
-            const l = readWavSampleF32(w, f, 0);
-            const r = readWavSampleF32(w, f, 1);
-            mix[f * 2] += l;
-            mix[f * 2 + 1] += r;
-            peak = @max(peak, @max(@abs(mix[f * 2]), @abs(mix[f * 2 + 1])));
+    for (0..max_frames) |f| {
+        var l: f32 = 0.0;
+        var r: f32 = 0.0;
+        for (wavs[0..entries.len]) |w| {
+            if (f < w.total_frames) {
+                l += readWavSampleF32(w, f, 0);
+                r += readWavSampleF32(w, f, 1);
+            }
         }
+        peak = @max(peak, @max(@abs(l), @abs(r)));
     }
-    if (peak > 0.98) {
-        const scale = 0.98 / peak;
-        for (mix) |*s| s.* *= scale;
+    const scale: f32 = if (peak > 0.98) 0.98 / peak else 1.0;
+
+    const data_sz: u32 = @intCast(max_frames * 4);
+    const out = try a.alloc(u8, 44 + data_sz);
+    writeStereoPcm16WavHeader(out, data_sz, sample_rate);
+    for (0..max_frames) |f| {
+        var l: f32 = 0.0;
+        var r: f32 = 0.0;
+        for (wavs[0..entries.len]) |w| {
+            if (f < w.total_frames) {
+                l += readWavSampleF32(w, f, 0);
+                r += readWavSampleF32(w, f, 1);
+            }
+        }
+        std.mem.writeInt(i16, out[44 + f * 4 ..][0..2], f32ToPcm16(l * scale), .little);
+        std.mem.writeInt(i16, out[44 + f * 4 + 2 ..][0..2], f32ToPcm16(r * scale), .little);
     }
-    return try encodeStereoPcm16Wav(a, mix, sample_rate);
+    return out;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
