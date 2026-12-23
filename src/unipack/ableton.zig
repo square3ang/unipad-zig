@@ -77,7 +77,7 @@ pub fn loadFromFiles(
     defer work_arena.deinit();
     const wa = work_arena.allocator();
 
-    const proj = try buildProject(wa, files, fallback_title);
+    const proj = try buildProject(wa, gpa, files, fallback_title);
 
     const pk = try gpa.create(UniPack);
     pk.* = .{
@@ -162,7 +162,7 @@ pub fn convertFilesToUniPackZipBuffer(
     defer work_arena.deinit();
     const wa = work_arena.allocator();
 
-    const proj = try buildProject(wa, files, fallback_title);
+    const proj = try buildProject(wa, gpa, files, fallback_title);
 
     var zw: ZipBufWriter = .{};
     defer zw.deinit(gpa);
@@ -201,7 +201,7 @@ pub fn convertToUniPackZip(
 
     const files = try pack_mod.collectInputFiles(wa, io, input_path);
     const fallback = stemOfPath(input_path);
-    const proj = try buildProject(wa, files, fallback);
+    const proj = try buildProject(wa, gpa, files, fallback);
 
     const arch = c.archive_write_new() orelse return error.ArchiveInitFailed;
     defer _ = c.archive_write_free(arch);
@@ -619,7 +619,7 @@ const ParsedAls = struct {
     max_chain_seen: u8 = 0,
 };
 
-fn buildProject(a: std.mem.Allocator, files: []const VirtualFile, fallback_title: []const u8) !ConvertedProject {
+fn buildProject(a: std.mem.Allocator, gpa: std.mem.Allocator, files: []const VirtualFile, fallback_title: []const u8) !ConvertedProject {
     const als_file = findAlsFile(files) orelse return error.MissingAlsFile;
     var parsed: ParsedAls = .{};
     try parseAlsGzipStream(a, als_file.bytes, &parsed);
@@ -845,6 +845,8 @@ fn buildProject(a: std.mem.Allocator, files: []const VirtualFile, fallback_title
     for (led_cells) |*c_evs| c_evs.* = &.{};
 
     if (parsed.light_root_racks.items.len > 0) {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
         var midiext = try buildMidiExtCtx(a, files, &parsed, &hash_cache);
         const beat_ms = 60000.0 / std.math.clamp(parsed.tempo, 20.0, 400.0);
         for (0..chain_count) |ch_usize| {
@@ -857,7 +859,7 @@ fn buildProject(a: std.mem.Allocator, files: []const VirtualFile, fallback_title
                     const ci = (ch_usize * 8 + r_u) * 8 + col_u;
                     var light_wh: ?u8 = null;
                     const anims = try simulatePadLights(
-                        a,
+                        &scratch,
                         &parsed,
                         &midiext,
                         &hash_cache,
@@ -2881,6 +2883,7 @@ const MidiExtEntry = struct {
 };
 
 const MidiExtCtx = struct {
+    project_alloc: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(u32, MidiExtEntry) = .empty,
     mid_path_index: std.StringHashMapUnmanaged(VirtualFile) = .empty,
     mid_base_index: std.StringHashMapUnmanaged(VirtualFile) = .empty,
@@ -2894,7 +2897,7 @@ fn buildMidiExtCtx(
     parsed: *const ParsedAls,
     hash_cache: *m4l.AmxdHashCache,
 ) !MidiExtCtx {
-    var ctx: MidiExtCtx = .{};
+    var ctx: MidiExtCtx = .{ .project_alloc = a };
     for (files) |f| {
         if (endsWithIgnoreCase(f.rel_path, ".mid") or endsWithIgnoreCase(f.rel_path, ".midi")) {
             const low_full = try lowerAlloc(a, f.rel_path);
@@ -3010,10 +3013,10 @@ fn resolveMidiExtNotes(
             if (entry.file_path.len > 0) {
                 const vf = try lookupMidiVirtualFile(a, ctx, entry.file_path, "");
                 const notes: []const SimNote = if (vf) |f|
-                    try parseSmfNotes(a, f.bytes, entry.temp1, entry.temp2)
+                    try parseSmfNotes(ctx.project_alloc, f.bytes, entry.temp1, entry.temp2)
                 else
                     &.{};
-                try ctx.cache.put(a, mx.lom_id, notes);
+                try ctx.cache.put(ctx.project_alloc, mx.lom_id, notes);
                 return notes;
             }
         }
@@ -3236,7 +3239,7 @@ fn resolveDropMidiNotes(
 }
 
 fn simulatePadLights(
-    a: std.mem.Allocator,
+    scratch: *std.heap.ArenaAllocator,
     parsed: *const ParsedAls,
     midiext: *MidiExtCtx,
     hash_cache: *m4l.AmxdHashCache,
@@ -3249,7 +3252,8 @@ fn simulatePadLights(
     wormhole_out: *?u8,
 ) ![]const LedCellAnim {
     var cycle_len: usize = 1;
-    const anim0 = try simulatePadLightsPress(a, parsed, midiext, hash_cache, files, custom_palette, layout, beat_ms, chain, trig_note, 0, &cycle_len, wormhole_out);
+    const a = midiext.project_alloc;
+    const anim0 = try simulatePadLightsPress(scratch, parsed, midiext, hash_cache, files, custom_palette, layout, beat_ms, chain, trig_note, 0, &cycle_len, wormhole_out);
     if (cycle_len <= 1) {
         if (anim0.events.len == 0) return &.{};
         const single = try a.alloc(LedCellAnim, 1);
@@ -3262,7 +3266,7 @@ fn simulatePadLights(
     var any_non_empty = anim0.events.len > 0;
     for (1..cycle_len) |p| {
         var dummy: usize = cycle_len;
-        anims[p] = try simulatePadLightsPress(a, parsed, midiext, hash_cache, files, custom_palette, layout, beat_ms, chain, trig_note, p, &dummy, wormhole_out);
+        anims[p] = try simulatePadLightsPress(scratch, parsed, midiext, hash_cache, files, custom_palette, layout, beat_ms, chain, trig_note, p, &dummy, wormhole_out);
         if (anims[p].events.len > 0) any_non_empty = true;
     }
     if (!any_non_empty) return &.{};
@@ -3270,7 +3274,7 @@ fn simulatePadLights(
 }
 
 fn simulatePadLightsPress(
-    a: std.mem.Allocator,
+    scratch: *std.heap.ArenaAllocator,
     parsed: *const ParsedAls,
     midiext: *MidiExtCtx,
     hash_cache: *m4l.AmxdHashCache,
@@ -3284,6 +3288,9 @@ fn simulatePadLightsPress(
     cycle_len: *usize,
     wormhole_out: *?u8,
 ) !LedCellAnim {
+    // Only final events and shared device caches survive a press.
+    defer _ = scratch.reset(.retain_capacity);
+    const a = scratch.allocator();
     var out_notes: std.ArrayList(SimNote) = .empty;
     defer out_notes.deinit(a);
 
@@ -3421,7 +3428,7 @@ fn simulatePadLightsPress(
             },
         }
     }
-    return .{ .events = events.items, .loop = if (any_loop) 0 else 1 };
+    return .{ .events = try midiext.project_alloc.dupe(LedEvent, events.items), .loop = if (any_loop) 0 else 1 };
 }
 
 fn branchChildRackMatchesNote(parsed: *const ParsedAls, b: *const MidiBranch, note: u8) bool {
@@ -3640,7 +3647,7 @@ fn evalDeviceChain(
             .mx_ext => |mx| {
                 pending_multi_sel = null;
                 if (!mx.on) continue;
-                const id = m4l.identifyMxDevice(a, hash_cache, files, mx);
+                const id = m4l.identifyMxDevice(midiext.project_alloc, hash_cache, files, mx);
                 switch (id.kind) {
                     .delay => try m4l.applyDelay(a, mx, parsed.tempo, cur.items, &next),
                     .flip => try m4l.applyFlip(a, mx, layout, cur.items, &next),
@@ -5018,7 +5025,7 @@ test "ableton streaming parser and lightshow simulator convert synthetic als" {
         .{ .rel_path = "Open Here/Demo.als", .bytes = synthetic_als },
         .{ .rel_path = "Page 1/kick.wav", .bytes = "RIFF" },
     };
-    const proj = try buildProject(a, &files, "Demo");
+    const proj = try buildProject(a, std.testing.allocator, &files, "Demo");
     try std.testing.expectEqualStrings("Demo", proj.title);
     try std.testing.expectEqual(@as(u8, 1), proj.chain_count);
     // Note 36 -> (row=7, col=0)
@@ -5172,7 +5179,7 @@ test "ableton keytrack backfill, heart wrapper+velocity scaling, outer inst rack
         .{ .rel_path = "MIDIext/Demo/1-1.mid", .bytes = &mini_mid },
     };
 
-    const proj = try buildProject(a, &files, "Fallback");
+    const proj = try buildProject(a, std.testing.allocator, &files, "Fallback");
     // Root Main.als preferred over nested Sub/Old.als
     try std.testing.expectEqualStrings("Main", proj.title);
     // Outer InstrumentBranch -> DrumGroupDevice -> kick.wav on note 36 (row 7, col 0)
@@ -5296,7 +5303,7 @@ test "ableton live 9 legacy launchpad S colors, simpler trim, layer mix, and pur
         .{ .rel_path = "Samples/layer.wav", .bytes = wav_b },
     };
 
-    const proj = try buildProject(a, &files, "Fallback");
+    const proj = try buildProject(a, std.testing.allocator, &files, "Fallback");
     // Trimmed long.wav (300 frames) + layer.wav (400 frames) mixed into 1 single layered WAV entry on pad (7,0)
     try std.testing.expectEqual(@as(usize, 1), proj.sound_cells[7 * 8 + 0].len);
     const mixed_id = proj.sound_cells[7 * 8 + 0][0].sample_id;
@@ -5352,7 +5359,7 @@ test "ableton live 9 legacy launchpad S colors, simpler trim, layer mix, and pur
         .{ .rel_path = "Samples/long.wav", .bytes = wav_a },
         .{ .rel_path = "Samples/layer.wav", .bytes = wav_b },
     };
-    const seq_proj = try buildProject(a, &seq_files, "Seq");
+    const seq_proj = try buildProject(a, std.testing.allocator, &seq_files, "Seq");
     // Placed in chain 1 (outer sel 1..1 preserved despite inner sel 0..0) as 2 separate sequential entries
     try std.testing.expectEqual(@as(usize, 0), seq_proj.sound_cells[7 * 8 + 0].len);
     try std.testing.expectEqual(@as(usize, 2), seq_proj.sound_cells[64 + 7 * 8 + 0].len);
@@ -5436,7 +5443,7 @@ test "ableton live 8 automation params, empty rack passthrough, non-live track f
         .{ .rel_path = "MIDI/drop.mid", .bytes = &mini_mid },
     };
 
-    const proj = try buildProject(a, &files, "Live8");
+    const proj = try buildProject(a, std.testing.allocator, &files, "Live8");
     // Pad 36 (7,0): passed through empty 0-branch rack, Live 8 MaxOut=75 (LP S Red) -> RGB vel 5
     try std.testing.expectEqual(@as(usize, 1), proj.led_cells[7 * 8 + 0].len);
     try std.testing.expectEqual(@as(u8, 5), proj.led_cells[7 * 8 + 0][0].events[0].pad_on.velocity);
@@ -5619,7 +5626,7 @@ test "amethyst m4l full pipeline: wormhole, flip, iris, resonator, macro mapping
         .{ .rel_path = "palette.txt", .bytes = custom_pal },
     };
 
-    const proj = try buildProject(a, &files, "AmethystTest");
+    const proj = try buildProject(a, std.testing.allocator, &files, "AmethystTest");
     try std.testing.expectEqual(@as(u8, 2), proj.chain_count);
 
     // 1. Pad 36 (7,0) Chain 0: Wormhole Lite target = chain 1 (2nd page), AND Transpose=+12 halved WAV frame count!
