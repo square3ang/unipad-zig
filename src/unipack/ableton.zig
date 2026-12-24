@@ -749,13 +749,15 @@ fn buildProject(a: std.mem.Allocator, gpa: std.mem.Allocator, files: []const Vir
             low_path;
 
         const sample_id: u32 = if (file_to_id.get(key)) |existing| existing else blk: {
-            const vf = if (needs_fx)
-                (try processSampleFile(a, orig_vf, low_path, pm, &decoded_cache)) orelse orig_vf
-            else
-                orig_vf;
+            const processed = if (needs_fx) try processSampleFile(a, orig_vf, low_path, pm, &decoded_cache) else null;
+            // Unsupported slices share the original instead of embedding it once per pad.
+            const storage_key = if (processed == null) low_path else key;
+            if (needs_fx and processed == null) {
+                if (file_to_id.get(low_path)) |existing| break :blk existing;
+            }
             const id: u32 = @intCast(raw_sounds.items.len);
-            try raw_sounds.append(a, vf);
-            try file_to_id.put(a, key, id);
+            try raw_sounds.append(a, processed orelse orig_vf);
+            try file_to_id.put(a, storage_key, id);
             break :blk id;
         };
 
@@ -4335,6 +4337,7 @@ pub fn launchpadSToRgbVelocity(vel: u8) u8 {
 // ============================================================================
 
 const WavSlice = struct {
+    big_endian: bool = false,
     audio_fmt: u16,
     channels: u16,
     sample_rate: u32,
@@ -4393,11 +4396,65 @@ fn parseWav(bytes: []const u8) ?WavSlice {
     };
 }
 
+fn parseAiff(bytes: []const u8) ?WavSlice {
+    if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], "FORM")) return null;
+    const aifc = std.mem.eql(u8, bytes[8..12], "AIFC");
+    if (!aifc and !std.mem.eql(u8, bytes[8..12], "AIFF")) return null;
+    const size: usize = std.mem.readInt(u32, bytes[4..8], .big);
+    if (size < 4 or size > bytes.len - 8) return null;
+    var chunks = bytes[12 .. 8 + size];
+    var comm: []const u8 = &.{};
+    var data: []const u8 = &.{};
+    while (chunks.len >= 8) {
+        const len: usize = std.mem.readInt(u32, chunks[4..8], .big);
+        if (len > chunks.len - 8) return null;
+        const payload = chunks[8 .. 8 + len];
+        if (std.mem.eql(u8, chunks[0..4], "COMM")) comm = payload;
+        if (std.mem.eql(u8, chunks[0..4], "SSND")) {
+            if (len < 8) return null;
+            const offset: usize = std.mem.readInt(u32, payload[0..4], .big);
+            if (offset > len - 8) return null;
+            data = payload[8 + offset ..];
+        }
+        chunks = chunks[8 + len ..];
+        if (len & 1 != 0 and chunks.len > 0) chunks = chunks[1..];
+    }
+    if (comm.len < 18 or (aifc and comm.len < 22)) return null;
+    const little = aifc and std.mem.eql(u8, comm[18..22], "sowt");
+    if (aifc and !little and !std.mem.eql(u8, comm[18..22], "NONE")) return null;
+    const channels = std.mem.readInt(u16, comm[0..2], .big);
+    const frames = std.mem.readInt(u32, comm[2..6], .big);
+    const bits = std.mem.readInt(u16, comm[6..8], .big);
+    if (channels == 0 or channels > 2 or (bits != 16 and bits != 24 and bits != 32)) return null;
+    const stride = channels * (bits / 8);
+    if (frames == 0 or frames > data.len / stride) return null;
+    // AIFF stores Hz as an 80-bit extended float with an explicit integer bit.
+    const exp = std.mem.readInt(u16, comm[8..10], .big);
+    if (exp < 16383 or exp > 16383 + 19 or comm[10] & 0x80 == 0) return null;
+    const rate = std.mem.readInt(u32, comm[10..14], .big) >> @intCast(16383 + 31 - exp);
+    return .{
+        .big_endian = !little,
+        .audio_fmt = 1,
+        .channels = channels,
+        .sample_rate = rate,
+        .block_align = stride,
+        .bits_per_sample = bits,
+        .data = data,
+        .total_frames = frames,
+    };
+}
+
+fn isAiff(path: []const u8) bool {
+    return endsWithIgnoreCase(path, ".aiff") or endsWithIgnoreCase(path, ".aif");
+}
+
 fn shouldTrimSample(pm: PadMapping, vf: VirtualFile) bool {
     if (pm.sample_start > 0) return true;
     if (pm.sample_end == 0) return false;
     if (pm.default_duration > 0 and pm.sample_end + 64 < pm.default_duration) return true;
-    if (endsWithIgnoreCase(vf.rel_path, ".wav")) {
+    if (is_wasm and isAiff(vf.rel_path)) {
+        if (parseAiff(vf.bytes)) |w| return pm.sample_end < w.total_frames;
+    } else if (endsWithIgnoreCase(vf.rel_path, ".wav")) {
         if (parseWav(vf.bytes)) |w| {
             if (pm.sample_end + 64 < w.total_frames) return true;
         }
@@ -4570,14 +4627,16 @@ fn processSampleFile(
     const start_frame = pm.sample_start;
     const end_frame = pm.sample_end;
 
-    if (endsWithIgnoreCase(vf.rel_path, ".wav")) {
+    const aiff = is_wasm and isAiff(vf.rel_path);
+    if (aiff or endsWithIgnoreCase(vf.rel_path, ".wav")) {
+        const w = (if (aiff) parseAiff(vf.bytes) else parseWav(vf.bytes)) orelse return null;
         if (!has_dsp) {
-            if (try trimWavBytes(a, vf.bytes, start_frame, end_frame)) |out| {
-                return .{ .rel_path = vf.rel_path, .bytes = out };
+            if (try trimWavBytes(a, w, start_frame, end_frame)) |out| {
+                const name = if (aiff) try std.fmt.allocPrint(a, "{s}.wav", .{stemOfPath(vf.rel_path)}) else vf.rel_path;
+                return .{ .rel_path = name, .bytes = out };
             }
             return null;
         }
-        const w = parseWav(vf.bytes) orelse return null;
         if (w.total_frames == 0) return null;
         const s: usize = @intCast(@min(start_frame, w.total_frames));
         const e: usize = @intCast(if (end_frame > start_frame) @min(end_frame, w.total_frames) else w.total_frames);
@@ -4625,13 +4684,12 @@ fn processSampleFile(
     return null;
 }
 
-fn trimWavBytes(a: std.mem.Allocator, bytes: []const u8, start_frame: u64, end_frame: u64) !?[]u8 {
-    const w = parseWav(bytes) orelse return null;
+fn trimWavBytes(a: std.mem.Allocator, w: WavSlice, start_frame: u64, end_frame: u64) !?[]u8 {
     if (w.total_frames == 0) return null;
     const s = @min(start_frame, w.total_frames);
     const e = if (end_frame > s) @min(end_frame, w.total_frames) else w.total_frames;
     if (e <= s) return null;
-    if (s == 0 and e + 64 >= w.total_frames) return null;
+    if (s == 0 and e == w.total_frames) return null;
 
     const byte_start: usize = @intCast(s * w.block_align);
     const byte_end: usize = @intCast(e * w.block_align);
@@ -4657,6 +4715,11 @@ fn trimWavBytes(a: std.mem.Allocator, bytes: []const u8, start_frame: u64, end_f
     @memcpy(out[36..40], "data");
     std.mem.writeInt(u32, out[40..44], data_sz, .little);
     @memcpy(out[44..], payload);
+    if (w.big_endian) {
+        const width = w.bits_per_sample / 8;
+        var pos: usize = 44;
+        while (pos < out.len) : (pos += width) std.mem.reverse(u8, out[pos..][0..width]);
+    }
     return out;
 }
 
@@ -4754,17 +4817,12 @@ fn readWavSampleF32(w: WavSlice, frame: usize, ch: usize) f32 {
     if (w.audio_fmt == 3 and w.bits_per_sample == 32) {
         return @bitCast(std.mem.readInt(u32, w.data[off..][0..4], .little));
     }
+    const endian: std.builtin.Endian = if (w.big_endian) .big else .little;
     return switch (w.bits_per_sample) {
         8 => (@as(f32, @floatFromInt(w.data[off])) - 128.0) / 128.0,
-        16 => @as(f32, @floatFromInt(std.mem.readInt(i16, w.data[off..][0..2], .little))) / 32768.0,
-        24 => blk: {
-            const b0: i32 = w.data[off];
-            const b1: i32 = w.data[off + 1];
-            const b2: i32 = @as(i8, @bitCast(w.data[off + 2]));
-            const val: i32 = (b2 << 16) | (b1 << 8) | b0;
-            break :blk @as(f32, @floatFromInt(val)) / 8388608.0;
-        },
-        32 => @as(f32, @floatFromInt(std.mem.readInt(i32, w.data[off..][0..4], .little))) / 2147483648.0,
+        16 => @as(f32, @floatFromInt(std.mem.readInt(i16, w.data[off..][0..2], endian))) / 32768.0,
+        24 => @as(f32, @floatFromInt(std.mem.readInt(i24, w.data[off..][0..3], endian))) / 8388608.0,
+        32 => @as(f32, @floatFromInt(std.mem.readInt(i32, w.data[off..][0..4], endian))) / 2147483648.0,
         else => 0.0,
     };
 }

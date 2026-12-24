@@ -7,7 +7,7 @@ let wasmModulePromise = null;
 async function loadWasmModule() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
-      const url = new URL('./ableton-converter.wasm?v=7', self.location.href);
+      const url = new URL('./ableton-converter.wasm?v=8', self.location.href);
       try {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`Failed to load WASM module (HTTP ${res.status}).`);
