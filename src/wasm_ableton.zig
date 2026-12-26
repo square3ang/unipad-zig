@@ -57,13 +57,13 @@ export fn wasm_reset() void {
     clearOutputs();
 }
 
-fn isRelevantProjectFile(path: []const u8) bool {
+fn isRelevantProjectFile(path: []const u8, size: usize) bool {
     if (path.len == 0 or path[path.len - 1] == '/') return false;
     if (std.mem.startsWith(u8, path, "__MACOSX/")) return false;
     const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
     if (base.len == 0 or std.mem.startsWith(u8, base, "._")) return false;
     if (std.ascii.eqlIgnoreCase(base, ".ds_store")) return false;
-    if (std.ascii.eqlIgnoreCase(base, "0save")) return true;
+    if (ableton.isMidiSaveCandidate(path, size)) return true;
     const exts = [_][]const u8{ ".als", ".wav", ".mp3", ".ogg", ".flac", ".aif", ".aiff", ".mid", ".midi", ".amxd", ".pal", ".txt" };
     for (exts) |ext| {
         if (path.len >= ext.len and std.ascii.eqlIgnoreCase(path[path.len - ext.len ..], ext)) return true;
@@ -91,7 +91,7 @@ fn addOwnedFile(raw_path: []const u8, bytes_owned: []u8) !void {
 
 export fn wasm_add_file(path_ptr: [*]const u8, path_len: usize, data_ptr: [*]const u8, data_len: usize) i32 {
     const path = path_ptr[0..path_len];
-    if (!isRelevantProjectFile(path)) return 0;
+    if (!isRelevantProjectFile(path, data_len)) return 0;
     const copy = alloc.dupe(u8, data_ptr[0..data_len]) catch {
         setErr("Out of memory while copying input file");
         return -1;
@@ -162,7 +162,7 @@ fn extractZipIntoFiles(data: []const u8) !usize {
         const name = data[pos + 46 .. pos + 46 + name_len];
         pos += 46 + name_len + extra_len + comment_len;
 
-        if (!isRelevantProjectFile(name)) continue;
+        if (!isRelevantProjectFile(name, uncomp_sz)) continue;
         if (local_off > data.len or data.len - local_off < 30) return error.InvalidZip;
         if (std.mem.readInt(u32, data[local_off..][0..4], .little) != 0x04034b50) return error.InvalidZip;
         const l_name_len: usize = std.mem.readInt(u16, data[local_off + 26 ..][0..2], .little);

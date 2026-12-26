@@ -26,7 +26,7 @@ const mSize = document.getElementById('m-size');
 
 const RELEVANT_RE = /(?:^|\/)0save$|\.(?:als|wav|mp3|ogg|flac|aiff?|midi?|amxd|pal|txt)$/i;
 
-const worker = new Worker('./worker.js?v=8', { type: 'module' });
+const worker = new Worker('./worker.js?v=9', { type: 'module' });
 let busy = false;
 let lastBlobUrl = null;
 let lastFileName = 'unipack.zip';
@@ -152,7 +152,9 @@ async function convertFileList(items) {
       return;
     }
 
-    const relevant = items.filter((it) => RELEVANT_RE.test(it.relPath));
+    // Legacy MIDI Extension saves can have any extensionless name.
+    const relevant = items.filter(({ relPath, file }) =>
+      RELEVANT_RE.test(relPath) || (file.size <= 1024 * 1024 && /(?:^|\/)[^/.]+$/.test(relPath)));
     if (relevant.length === 0) {
       showError('Select a .zip archive or folder containing an Ableton project (.als) and audio samples.');
       return;

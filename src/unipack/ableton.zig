@@ -2893,6 +2893,13 @@ const MidiExtCtx = struct {
     mask_channels: std.AutoHashMapUnmanaged(u8, []const SimNote) = .empty,
 };
 
+pub fn isMidiSaveCandidate(path: []const u8, size: usize) bool {
+    const base = basenameOf(path);
+    if (std.ascii.eqlIgnoreCase(base, "0save")) return true;
+    return size <= 1024 * 1024 and base.len > 0 and
+        (std.mem.indexOfScalar(u8, base, '.') == null or endsWithIgnoreCase(base, ".txt"));
+}
+
 fn buildMidiExtCtx(
     a: std.mem.Allocator,
     files: []const VirtualFile,
@@ -2909,6 +2916,14 @@ fn buildMidiExtCtx(
         }
         if (std.ascii.eqlIgnoreCase(basenameOf(f.rel_path), "0save")) {
             try parseZeroSave(a, f.bytes, &ctx);
+        }
+    }
+    // MIDI Extension 1.x allows arbitrary save names, often the lights folder name.
+    if (ctx.entries.count() == 0) {
+        for (files) |f| {
+            if (isMidiSaveCandidate(f.rel_path, f.bytes.len) and std.mem.indexOf(u8, f.bytes, "midifile") != null) {
+                try parseZeroSave(a, f.bytes, &ctx);
+            }
         }
     }
 
@@ -2935,7 +2950,8 @@ fn buildMidiExtCtx(
 }
 
 fn parseZeroSave(a: std.mem.Allocator, bytes: []const u8, ctx: *MidiExtCtx) !void {
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const text = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len < 6) continue;
